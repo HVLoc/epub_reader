@@ -17,66 +17,154 @@ class _ReaderViewState extends State<ReaderView> {
   late EpubController _epubController;
   final mainCtrl = Get.find<MainController>();
 
+  bool _isTtsActive = false;
+  List<EpubChapter> _allChapters = [];
+  int _ttsChapterIndex = 0;
+  int _estimatedParagraphCount = 20;
+
+  double startPercent = 0.0;
+
   @override
   void initState() {
     super.initState();
-
     _epubController = EpubController(
       document: EpubDocument.openFile(File(widget.book.path)),
-      // Sử dụng CFI chính xác để nhảy đến vị trí cũ
       epubCfi: widget.book.lastCfi > 0
-          ? "epubcfi(/6/${widget.book.lastCfi * 2}!)" // Nhân 2 vì cấu trúc CFI của epub thường nhảy theo bước 2
+          ? "epubcfi(/6/${widget.book.lastCfi * 2}!)"
           : null,
     );
 
-    // Lắng nghe sự thay đổi vị trí từ đang đọc từ TTS
-    // Sử dụng debounce để tránh việc cuộn quá dồn dập gây giật lag
-    debounce(mainCtrl.audioHandler.wordOffset, (int offset) {
-      _handleAutoScroll(offset);
-    }, time: const Duration(milliseconds: 500));
+    _epubController.document.then((book) {
+      if (mounted) {
+        _allChapters = _flattenChapters(book.Chapters ?? []);
+        debugPrint("📚 Loaded ${_allChapters.length} chapters");
+      }
+    });
+
+    mainCtrl.audioHandler.onChapterComplete = _onTtsChapterComplete;
+
+    debounce(
+      mainCtrl.audioHandler.readingProgress,
+      _onReadingProgressChanged,
+      time: const Duration(milliseconds: 600),
+    );
   }
 
-  void _handleAutoScroll(int offset) {
-    if (!mainCtrl.isReading.value || offset <= 0) return;
+  List<EpubChapter> _flattenChapters(List<EpubChapter> chapters) {
+    final result = <EpubChapter>[];
+    for (final ch in chapters) {
+      result.add(ch);
+      for (final sub in ch.SubChapters ?? []) {
+        result.add(sub);
+      }
+    }
+    return result;
+  }
 
+  void _onReadingProgressChanged(double progress) {
+    if (!_isTtsActive || !mounted) return;
+    final chapterSpine = (_ttsChapterIndex + 1) * 2;
+    final paraIdx = (progress * _estimatedParagraphCount * 2).toInt();
+    if (paraIdx < 2) return;
     try {
-      final currentChapter = _epubController.currentValue?.chapter;
-      if (currentChapter == null) return;
+      _epubController.gotoEpubCfi("epubcfi(/6/$chapterSpine!/4/$paraIdx)");
+    } catch (_) {}
+  }
 
-      // Logic cuộn nâng cao:
-      // Vì chúng ta không thể highlight từng từ trong EpubView mặc định,
-      // ta sẽ tính toán tỷ lệ % của đoạn văn bản đã đọc trong tổng số ký tự của chương.
+  Future<void> _readChapterAtIndex(int index,
+      {double startPercent = 0.0}) async {
+    if (!_isTtsActive || !mounted) return;
 
-      String plainText = mainCtrl.audioHandler.wordOffset.toString();
-      if (plainText.isEmpty) return;
+    while (index < _allChapters.length) {
+      final html = _allChapters[index].HtmlContent ?? "";
+      if (html.trim().length >= 10) break;
+      index++;
+    }
 
-      double progress = offset / plainText.length;
+    if (index >= _allChapters.length) {
+      _handleEndOfBook();
+      return;
+    }
 
-      // Nếu đã đọc quá 90% chương, có thể chuẩn bị cuộn sang chương mới hoặc dừng
-      if (progress > 0.95) return;
+    _ttsChapterIndex = index;
+    final chapter = _allChapters[index];
+    final title = chapter.Title?.trim() ?? widget.book.name;
+    final html = chapter.HtmlContent ?? "";
 
-      // Thực hiện cuộn tương đối:
-      // Một số phiên bản epub_view hỗ trợ scrollTo qua ScrollController ngầm.
-      // Nếu không, ta sử dụng gotoEpubCfi để nhảy đến vị trí tương đối trong chương.
+    _estimatedParagraphCount =
+        RegExp(r'<p[\s>]', caseSensitive: false).allMatches(html).length;
+    if (_estimatedParagraphCount < 5) _estimatedParagraphCount = 20;
 
-      // Cách tiếp cận thực tế nhất: Nhảy đến đoạn (paragraph) tương đối
-      // CFI cấu trúc: /6/chương_index*2!/4/đoạn_index*2
-      int chapterFactor =
-          (_epubController.currentValue?.chapterNumber ?? 1) * 2;
+    // Truyền startPercent vào controller
+    final started =
+        await mainCtrl.startReading(html, title, startPercent: startPercent);
 
-      // Giả sử trung bình một chương có 20-50 đoạn văn, ta nhảy dựa trên % tiến độ
-      int estimatedParagraph = (progress * 40).toInt() * 2;
-      if (estimatedParagraph < 2) estimatedParagraph = 2;
+    if (!started && _isTtsActive && mounted) {
+      _readChapterAtIndex(
+          index + 1); // Nếu skip chương thì chương sau đọc từ đầu (percent = 0)
+    }
+  }
 
-      _epubController
-          .gotoEpubCfi("epubcfi(/6/$chapterFactor!/4/$estimatedParagraph)");
-    } catch (e) {
-      debugPrint("Lỗi cuộn tự động: $e");
+  void _onTtsChapterComplete() {
+    if (!_isTtsActive || !mounted) return;
+    _readChapterAtIndex(_ttsChapterIndex + 1);
+  }
+
+  void _handleEndOfBook() {
+    if (!mounted) return;
+    setState(() => _isTtsActive = false);
+    mainCtrl.stopReading();
+    Get.snackbar("🎉 Đã đọc xong!", "Bạn đã hoàn thành cuốn sách.");
+  }
+
+  void _togglePlayStop() {
+    if (mainCtrl.isReading.value || mainCtrl.audioHandler.isPaused.value) {
+      setState(() => _isTtsActive = false);
+      mainCtrl.stopReading();
+    } else {
+      if (_allChapters.isEmpty) return;
+
+      // 1. Lấy CFI tại vị trí hiện tại của màn hình
+      final String? currentCfi = _epubController.generateEpubCfi();
+      double startPercent = 0.0;
+
+      if (currentCfi != null) {
+        // Phân tích CFI để lấy Paragraph Index
+        // Ví dụ: epubcfi(/6/4!/4/12) -> lấy số 12
+        final match = RegExp(r'\/4\/(\d+)').firstMatch(currentCfi);
+        if (match != null) {
+          int paraIndex = int.parse(match.group(1)!);
+          // Ước tính phần trăm: paraIndex thường nhảy cách 2 (2, 4, 6...)
+          // ta chia cho (tổng số đoạn văn * 2)
+          startPercent =
+              (paraIndex / (_estimatedParagraphCount * 2)).clamp(0.0, 1.0);
+        }
+      }
+
+      final currentNum = _epubController.currentValue?.chapterNumber ?? 1;
+      final startIndex = (currentNum - 1).clamp(0, _allChapters.length - 1);
+
+      setState(() => _isTtsActive = true);
+      mainCtrl.audioHandler.onChapterComplete = _onTtsChapterComplete;
+
+      // 2. Bắt đầu đọc từ vị trí startPercent
+      _readChapterAtIndex(startIndex, startPercent: startPercent);
+    }
+  }
+
+  /// Nút Tạm dừng/Tiếp tục
+  void _togglePauseResume() {
+    if (mainCtrl.audioHandler.isPaused.value) {
+      mainCtrl.audioHandler.resumeReading();
+    } else {
+      mainCtrl.audioHandler.pauseReading();
     }
   }
 
   @override
   void dispose() {
+    mainCtrl.audioHandler.onChapterComplete = null;
+    mainCtrl.stopReading();
     _epubController.dispose();
     super.dispose();
   }
@@ -94,48 +182,75 @@ class _ReaderViewState extends State<ReaderView> {
           ),
         ),
         actions: [
-          Obx(() => IconButton(
-                icon: Icon(
-                  mainCtrl.isReading.value
-                      ? Icons.stop_circle
-                      : Icons.play_circle_fill,
-                  color: mainCtrl.isReading.value ? Colors.redAccent : null,
-                  size: 32,
-                ),
-                // Trong ReaderView - nút IconButton
-                onPressed: () {
-                  // Lấy giá trị hiện tại của chương đang hiển thị trên màn hình
-                  final currentChapter = _epubController.currentValue?.chapter;
+          Obx(() {
+            final isReading = mainCtrl.isReading.value; // Đang chạy tts thực tế
+            final isPaused =
+                mainCtrl.audioHandler.isPaused.value; // Trạng thái pause
 
-                  if (currentChapter != null) {
-                    // Truyền HtmlContent của ĐÚNG chương hiện tại
-                    mainCtrl.toggleTts(
-                        currentChapter.HtmlContent ?? "", widget.book.name);
-                  } else {
-                    Get.snackbar("Lỗi", "Chưa tải xong nội dung sách");
-                  }
-                },
-              )),
+            // Nếu không đọc và không pause -> Chỉ hiện nút Play
+            if (!isReading && !isPaused) {
+              return IconButton(
+                icon: const Icon(Icons.play_circle_fill, size: 32),
+                onPressed: _togglePlayStop,
+              );
+            }
+
+            // Nếu đang đọc hoặc đang pause -> Hiện 2 nút: Pause/Resume và Stop
+            return Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  icon: Icon(
+                    isPaused ? Icons.play_arrow : Icons.pause,
+                    color: Colors.blueAccent,
+                  ),
+                  onPressed: _togglePauseResume,
+                ),
+                IconButton(
+                  icon: const Icon(Icons.stop_circle,
+                      color: Colors.redAccent, size: 32),
+                  onPressed: _togglePlayStop,
+                ),
+              ],
+            );
+          }),
         ],
       ),
-      body: EpubView(
-        controller: _epubController,
-        onChapterChanged: (value) {
-          if (value != null) {
-            // Cập nhật vị trí chương vào cơ sở dữ liệu
-            mainCtrl.updateProgress(widget.book.path, value.chapterNumber);
+      body: Column(
+        children: [
+          // Hiển thị thanh tiến trình đọc chương
+          Obx(() => mainCtrl.isReading.value ||
+                  mainCtrl.audioHandler.isPaused.value
+              ? LinearProgressIndicator(
+                  value: mainCtrl.audioHandler.readingProgress.value,
+                  backgroundColor: Colors.grey[200],
+                  valueColor: const AlwaysStoppedAnimation<Color>(Colors.blue),
+                  minHeight: 2,
+                )
+              : const SizedBox.shrink()),
+          Expanded(
+            child: EpubView(
+              controller: _epubController,
+              onChapterChanged: (value) {
+                if (value == null) return;
+                mainCtrl.updateProgress(widget.book.path, value.chapterNumber);
 
-            // Nếu đang đọc TTS mà chuyển chương, ta nên dừng hoặc reset text
-            if (mainCtrl.isReading.value) {
-              // Tùy chọn: Tự động đọc tiếp chương mới hoặc dừng lại
-              // mainCtrl.toggleTts(value.chapter?.HtmlContent ?? "", widget.book.name);
-            }
-          }
-        },
-        builders: EpubViewBuilders<DefaultBuilderOptions>(
-          options: const DefaultBuilderOptions(),
-          chapterDividerBuilder: (_) => const Divider(height: 1),
-        ),
+                if (!_isTtsActive) return;
+
+                final newIndex = value.chapterNumber - 1;
+                if (newIndex != _ttsChapterIndex) {
+                  mainCtrl.stopReading().then((_) {
+                    if (_isTtsActive && mounted) {
+                      mainCtrl.audioHandler.onChapterComplete =
+                          _onTtsChapterComplete;
+                      _readChapterAtIndex(newIndex);
+                    }
+                  });
+                }
+              },
+            ),
+          ),
+        ],
       ),
     );
   }
